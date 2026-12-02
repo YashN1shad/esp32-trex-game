@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32 Ultrasonic T-Rex Game</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      color: #38bdf8;
+      font-size: 1.6rem;
+    }
+    .subtitle {
+      margin: 0 0 16px;
+      color: #94a3b8;
+      font-size: 0.95rem;
+    }
+    .hud {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      justify-content: center;
+      margin-bottom: 14px;
+    }
+    .badge {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-size: 0.9rem;
+      min-width: 140px;
+      text-align: center;
+    }
+    .badge strong {
+      display: block;
+      font-size: 1.15rem;
+      margin-top: 2px;
+    }
+    .state-duck { color: #f59e0b; }
+    .state-jump { color: #38bdf8; }
+    .state-run  { color: #22c55e; }
+    .state-off  { color: #ef4444; }
+
+    canvas {
+      background: #f8fafc;
+      border-radius: 12px;
+      box-shadow: 0 12px 35px rgba(0, 0, 0, 0.45);
+      max-width: 100%;
+      display: block;
+    }
+    .controls {
+      margin-top: 14px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+    }
+    input[type="text"] {
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px 12px;
+      width: 220px;
+      font-size: 0.9rem;
+    }
+    button {
+      background: #0284c7;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 0.9rem;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:hover { background: #0369a1; }
+    button.secondary { background: #334155; }
+    button.secondary:hover { background: #475569; }
+    .legend {
+      margin-top: 12px;
+      font-size: 0.85rem;
+      color: #94a3b8;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <h1>ESP32 Ultrasonic T-Rex Runner</h1>
+  <p class="subtitle">Connect to Wi-Fi <strong>ESP32_IOT</strong> or use Keyboard (Space/Up = Jump, Down = Duck)</p>
+
+  <div class="hud">
+    <div class="badge">
+      ESP32 Status
+      <strong id="connStatus" class="state-off">Disconnected</strong>
+    </div>
+    <div class="badge">
+      Distance
+      <strong id="distVal">-- cm</strong>
+    </div>
+    <div class="badge">
+      Action
+      <strong id="actionVal" class="state-run">RUN</strong>
+    </div>
+    <div class="badge">
+      Score / Best
+      <strong id="scoreVal">0 / 0</strong>
+    </div>
+  </div>
+
+  <canvas id="game" width="800" height="260"></canvas>
+
+  <div class="controls">
+    <input type="text" id="espUrl" value="http://192.168.4.1/distance" />
+    <button id="toggleEspBtn">ESP32 Polling: ON</button>
+    <button id="restartBtn" class="secondary">Restart Game</button>
+  </div>
+
+  <div class="legend">
+    Sensor Rules: <strong>&lt; 10 cm</strong> = Bend Down (Duck) &nbsp;|&nbsp;
+    <strong>10 – 20 cm</strong> = Run &nbsp;|&nbsp;
+    <strong>&gt; 20 cm</strong> = Jump
+  </div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+
+    const connStatusEl = document.getElementById("connStatus");
+    const distValEl = document.getElementById("distVal");
+    const actionValEl = document.getElementById("actionVal");
+    const scoreValEl = document.getElementById("scoreVal");
+    const espUrlInput = document.getElementById("espUrl");
+    const toggleEspBtn = document.getElementById("toggleEspBtn");
+    const restartBtn = document.getElementById("restartBtn");
+
+    const GROUND_Y = 215;
+    const GRAVITY = 0.65;
+    const JUMP_FORCE = -12.5;
+
+    let espEnabled = true;
+    let wasAbove20 = false;
+
+    const dino = {
+      x: 65,
+      y: GROUND_Y - 48,
+      width: 40,
+      standHeight: 48,
+      duckHeight: 26,
+      vy: 0,
+      isJumping: false,
+      isDucking: false,
+      legFrame: 0
+    };
+
+    let obstacles = [];
+    let speed = 5.5;
+    let score = 0;
+    let bestScore = 0;
+    let gameOver = false;
+    let frameCount = 0;
+    let nextSpawn = 70;
+
+    function jump() {
+      if (gameOver) {
+        resetGame();
+        return;
+      }
+      if (!dino.isJumping) {
+        dino.vy = JUMP_FORCE;
+        dino.isJumping = true;
+        dino.isDucking = false;
+      }
+    }
+
+    function setDuck(state) {
+      if (gameOver) return;
+      if (!dino.isJumping) {
+        dino.isDucking = state;
+      } else if (state) {
+        // Fast fall when ducking mid-air
+        dino.vy += 1.2;
+      }
+    }
+
+    function resetGame() {
+      obstacles = [];
+      speed = 5.5;
+      score = 0;
+      gameOver = false;
+      frameCount = 0;
+      nextSpawn = 60;
+      dino.y = GROUND_Y - dino.standHeight;
+      dino.vy = 0;
+      dino.isJumping = false;
+      dino.isDucking = false;
+    }
+
+    function spawnObstacle() {
+      const isBird = score > 150 && Math.random() < 0.35;
+      if (isBird) {
+        // Flying pterodactyl at head height (requires ducking) or low (requires jumping)
+        const highFly = Math.random() < 0.65;
+        obstacles.push({
+          type: "bird",
+          x: canvas.width + 20,
+          y: highFly ? GROUND_Y - 56 : GROUND_Y - 30,
+          width: 38,
+          height: 24,
+          wingFrame: 0
+        });
+      } else {
+        const tall = Math.random() < 0.5;
+        obstacles.push({
+          type: "cactus",
+          x: canvas.width + 20,
+          width: tall ? 22 : 30,
+          height: tall ? 46 : 32,
+          y: GROUND_Y - (tall ? 46 : 32)
+        });
+      }
+    }
+
+    function update() {
+      if (gameOver) return;
+
+      frameCount++;
+      score += 0.15;
+      if (Math.floor(score) > bestScore) {
+        bestScore = Math.floor(score);
+      }
+      speed = Math.min(11, 5.5 + score * 0.004);
+
+      // Dino physics
+      const currentHeight = dino.isDucking ? dino.duckHeight : dino.standHeight;
+      if (dino.isJumping) {
+        dino.vy += GRAVITY;
+        dino.y += dino.vy;
+        if (dino.y >= GROUND_Y - currentHeight) {
+          dino.y = GROUND_Y - currentHeight;
+          dino.vy = 0;
+          dino.isJumping = false;
+        }
+      } else {
+        dino.y = GROUND_Y - currentHeight;
+      }
+
+      if (frameCount % 6 === 0) dino.legFrame = 1 - dino.legFrame;
+
+      // Obstacles
+      nextSpawn--;
+      if (nextSpawn <= 0) {
+        spawnObstacle();
+        nextSpawn = Math.floor(55 + Math.random() * 55 - speed * 1.8);
+        if (nextSpawn < 35) nextSpawn = 35;
+      }
+
+      for (let i = obstacles.length - 1; i >= 0; i--) {
+        const obs = obstacles[i];
+        obs.x -= speed;
+        if (obs.type === "bird" && frameCount % 10 === 0) {
+          obs.wingFrame = 1 - obs.wingFrame;
+        }
+
+        // Collision box (slightly forgiving)
+        const dBox = {
+          x: dino.x + 6,
+          y: dino.y + 4,
+          w: (dino.isDucking ? 50 : dino.width) - 12,
+          h: currentHeight - 8
+        };
+        const oBox = {
+          x: obs.x + 4,
+          y: obs.y + 4,
+          w: obs.width - 8,
+          h: obs.height - 8
+        };
+
+        if (
+          dBox.x < oBox.x + oBox.w &&
+          dBox.x + dBox.w > oBox.x &&
+          dBox.y < oBox.y + oBox.h &&
+          dBox.y + dBox.h > oBox.y
+        ) {
+          gameOver = true;
+        }
+
+        if (obs.x + obs.width < 0) {
+          obstacles.splice(i, 1);
+        }
+      }
+
+      scoreValEl.textContent = `${Math.floor(score)} / ${bestScore}`;
+    }
+
+    function drawDino() {
+      ctx.fillStyle = "#1e293b";
+      if (dino.isDucking) {
+        // Ducking pose (wider & shorter)
+        ctx.fillRect(dino.x, dino.y, 46, 20);
+        ctx.fillRect(dino.x + 34, dino.y - 4, 18, 16);
+        // Eye
+        ctx.fillStyle = "#f8fafc";
+        ctx.fillRect(dino.x + 44, dino.y, 4, 4);
+        // Legs
+        ctx.fillStyle = "#1e293b";
+        ctx.fillRect(dino.x + (dino.legFrame ? 8 : 16), dino.y + 20, 6, 6);
+        ctx.fillRect(dino.x + (dino.legFrame ? 24 : 28), dino.y + 20, 6, 6);
+      } else {
+        // Standing / running pose
+        ctx.fillRect(dino.x + 6, dino.y + 14, 24, 24); // Body
+        ctx.fillRect(dino.x + 16, dino.y, 22, 18);     // Head
+        ctx.fillRect(dino.x, dino.y + 20, 8, 10);      // Tail
+        // Eye
+        ctx.fillStyle = "#f8fafc";
+        ctx.fillRect(dino.x + 28, dino.y + 4, 4, 4);
+        // Legs
+        ctx.fillStyle = "#1e293b";
+        const leftY = dino.isJumping ? 38 : (dino.legFrame ? 38 : 34);
+        const rightY = dino.isJumping ? 38 : (dino.legFrame ? 34 : 38);
+        ctx.fillRect(dino.x + 10, dino.y + leftY, 6, 10);
+        ctx.fillRect(dino.x + 22, dino.y + rightY, 6, 10);
+      }
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Ground
+      ctx.strokeStyle = "#64748b";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, GROUND_Y);
+      ctx.lineTo(canvas.width, GROUND_Y);
+      ctx.stroke();
+
+      // Obstacles
+      for (const obs of obstacles) {
+        if (obs.type === "cactus") {
+          ctx.fillStyle = "#15803d";
+          ctx.fillRect(obs.x + 6, obs.y, obs.width - 12, obs.height);
+          ctx.fillRect(obs.x, obs.y + 10, 8, 14);
+          ctx.fillRect(obs.x + obs.width - 8, obs.y + 14, 8, 12);
+        } else {
+          ctx.fillStyle = "#475569";
+          ctx.fillRect(obs.x, obs.y + 8, obs.width, 10);
+          ctx.fillRect(obs.x + 10, obs.wingFrame ? obs.y : obs.y + 16, 14, 8);
+        }
+      }
+
+      drawDino();
+
+      if (gameOver) {
+        ctx.fillStyle = "rgba(15, 23, 42, 0.7)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "bold 28px Segoe UI";
+        ctx.textAlign = "center";
+        ctx.fillText("GAME OVER", canvas.width / 2, canvas.height / 2 - 10);
+        ctx.font = "16px Segoe UI";
+        ctx.fillText("Jump (> 20 cm) or press Space to Restart", canvas.width / 2, canvas.height / 2 + 22);
+      }
+    }
+
+    function loop() {
+      update();
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    // Keyboard fallback controls
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space" || e.code === "ArrowUp") {
+        e.preventDefault();
+        jump();
+        actionValEl.textContent = "JUMP";
+        actionValEl.className = "state-jump";
+      } else if (e.code === "ArrowDown") {
+        e.preventDefault();
+        setDuck(true);
+        actionValEl.textContent = "DUCK";
+        actionValEl.className = "state-duck";
+      }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "ArrowDown") {
+        setDuck(false);
+        actionValEl.textContent = "RUN";
+        actionValEl.className = "state-run";
+      } else if (e.code === "Space" || e.code === "ArrowUp") {
+        actionValEl.textContent = "RUN";
+        actionValEl.className = "state-run";
+      }
+    });
+
+    // ESP32 Wi-Fi Polling
+    async function pollESP32() {
+      if (!espEnabled) return;
+      try {
+        const res = await fetch(espUrlInput.value.trim(), { cache: "no-store" });
+        const data = await res.json();
+        const d = Number(data.distance);
+
+        connStatusEl.textContent = "Connected";
+        connStatusEl.className = "state-run";
+
+        if (isNaN(d) || d < 0) {
+          distValEl.textContent = "-- cm";
+          return;
+        }
+
+        distValEl.textContent = `${d.toFixed(1)} cm`;
+
+        if (d < 10) {
+          setDuck(true);
+          wasAbove20 = false;
+          actionValEl.textContent = "DUCK (<10cm)";
+          actionValEl.className = "state-duck";
+        } else if (d > 20) {
+          setDuck(false);
+          if (!wasAbove20) {
+            jump();
+            wasAbove20 = true;
+          }
+          actionValEl.textContent = "JUMP (>20cm)";
+          actionValEl.className = "state-jump";
+        } else {
+          setDuck(false);
+          wasAbove20 = false;
+          actionValEl.textContent = "RUN (10-20cm)";
+          actionValEl.className = "state-run";
+        }
+      } catch (err) {
+        connStatusEl.textContent = "Disconnected";
+        connStatusEl.className = "state-off";
+      }
+    }
+
+    toggleEspBtn.addEventListener("click", () => {
+      espEnabled = !espEnabled;
+      toggleEspBtn.textContent = `ESP32 Polling: ${espEnabled ? "ON" : "OFF"}`;
+      if (!espEnabled) {
+        connStatusEl.textContent = "Paused";
+        connStatusEl.className = "state-duck";
+      }
+    });
+
+    restartBtn.addEventListener("click", resetGame);
+
+    setInterval(pollESP32, 60);
+    loop();
+  </script>
+</body>
+</html>
